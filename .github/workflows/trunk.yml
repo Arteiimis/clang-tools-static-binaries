@@ -7,7 +7,8 @@
 #
 # Consumers pin a release tag; nothing here is meant to be "latest" in a build
 # system that needs reproducible output. Locally a Scoop bucket follows the
-# `latest` release instead.
+# `latest` release instead. Nothing is ever pruned, because a pinned build has
+# to outlive the pin and a release costs a few megabytes.
 #
 # The build recipe (cmake flags, static CRT on Windows, deep-path excludes) is
 # copied from upstream build.py, which is what makes the binaries run on a
@@ -35,7 +36,6 @@ concurrency:
 
 env:
   LLVM_REPO: llvm/llvm-project
-  KEEP_RELEASES: "12"
 
 jobs:
   resolve:
@@ -285,18 +285,3 @@ jobs:
 
           Built by [`.github/workflows/trunk.yml`](../blob/master/.github/workflows/trunk.yml)
           on ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
-
-      - name: Prune old trunk releases
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          keep="${KEEP_RELEASES:-12}"
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
-            --json tagName,isLatest \
-            --jq '[.[] | select(.tagName | startswith("trunk-"))] | .['"$keep"':] | .[].tagName' \
-          | while read -r tag; do
-              [ -n "$tag" ] || continue
-              echo "deleting $tag"
-              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
-            done
