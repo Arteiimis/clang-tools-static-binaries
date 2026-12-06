@@ -1,0 +1,302 @@
+# Weekly trunk build of clang-format.
+#
+# Upstream `build.yml` builds LLVM *releases* (tarballs from the llvm-project
+# release page) and publishes one immutable release per version. This workflow
+# does the same thing for a moving target: it builds clang-format from
+# llvm-project main HEAD once a week and publishes it as `trunk-<sha12>`.
+#
+# Consumers pin a release tag; nothing here is meant to be "latest" in a build
+# system that needs reproducible output. Locally a Scoop bucket follows the
+# `latest` release instead.
+#
+# The build recipe (cmake flags, static CRT on Windows, deep-path excludes) is
+# copied from upstream build.py, which is what makes the binaries run on a
+# machine with nothing but the OS.
+
+name: Trunk clang-format
+
+on:
+  schedule:
+    # Mondays 04:17 UTC, after the weekend's LLVM activity has settled.
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      llvm_commit:
+        description: "llvm-project commit to build (empty = main HEAD)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trunk-clang-format
+  cancel-in-progress: false
+
+env:
+  LLVM_REPO: llvm/llvm-project
+  KEEP_RELEASES: "12"
+
+jobs:
+  resolve:
+    name: resolve llvm commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      exists: ${{ steps.resolve.outputs.exists }}
+    steps:
+      - name: Resolve commit and check for an existing release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SHA: ${{ inputs.llvm_commit }}
+        run: |
+          set -euo pipefail
+          sha="${INPUT_SHA:-}"
+          if [ -z "$sha" ]; then
+            sha=$(gh api "repos/${LLVM_REPO}/commits/main" --jq .sha)
+          fi
+          tag="trunk-${sha:0:12}"
+          exists=false
+          if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            exists=true
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+          echo "LLVM commit: $sha"
+          echo "Release tag: $tag (exists: $exists)"
+
+  build:
+    name: build ${{ matrix.platform }}
+    needs: resolve
+    if: needs.resolve.outputs.exists == 'false'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-amd64
+            asset: clang-format-trunk_linux-amd64
+          - runner: windows-2022
+            platform: windows-amd64
+            asset: clang-format-trunk_windows-amd64.exe
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Pin a CMake new enough for llvm-project main
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --disable-pip-version-check "cmake>=3.31"
+          cmake --version | head -1
+
+      - name: Fetch llvm-project source
+        shell: bash
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o llvm.tar.gz "https://codeload.github.com/${LLVM_REPO}/tar.gz/${SHA}"
+          python - <<'PY' > llvm-source.sha256
+          import hashlib
+          h = hashlib.sha256()
+          with open("llvm.tar.gz", "rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  h.update(chunk)
+          print(h.hexdigest() + "  llvm.tar.gz")
+          PY
+          mkdir -p src
+          # Deep test fixtures exceed MAX_PATH on Windows runners; upstream
+          # build.py skips the same three directories there.
+          EXCLUDES=""
+          if [ "${{ matrix.platform }}" = "windows-amd64" ]; then
+            EXCLUDES="--exclude=*/clang/test/Driver/Inputs/* --exclude=*/libcxx/test/std/input.output/filesystems/Inputs/static_test_env/* --exclude=*/libclc/amdgcn-mesa3d/*"
+          fi
+          if [ "${{ matrix.platform }}" = "windows-amd64" ]; then
+            "${SYSTEMROOT}/System32/tar.exe" -xzf llvm.tar.gz -C src --strip-components=1 $EXCLUDES
+          else
+            tar -xzf llvm.tar.gz -C src --strip-components=1
+          fi
+          du -sh src | head -1
+
+      - name: Configure and build (Linux)
+        if: matrix.platform == 'linux-amd64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S src/llvm -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLVM_ENABLE_PROJECTS=clang \
+            -DLLVM_TARGETS_TO_BUILD=X86 \
+            -DLLVM_ENABLE_ZLIB=OFF \
+            -DLLVM_ENABLE_ZSTD=OFF \
+            -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF
+          cmake --build build --target clang-format
+
+      - name: Configure and build (Windows)
+        if: matrix.platform == 'windows-amd64'
+        shell: cmd
+        run: |
+          cmake -S src\llvm -B build -A x64 ^
+            -DBUILD_SHARED_LIBS=OFF ^
+            -DLLVM_ENABLE_PROJECTS=clang ^
+            -DLLVM_TARGETS_TO_BUILD=X86 ^
+            -DLLVM_ENABLE_ZLIB=OFF ^
+            -DLLVM_ENABLE_ZSTD=OFF ^
+            -DLLVM_INCLUDE_TESTS=OFF ^
+            -DLLVM_INCLUDE_EXAMPLES=OFF ^
+            -DLLVM_INCLUDE_BENCHMARKS=OFF ^
+            -DLLVM_INCLUDE_DOCS=OFF ^
+            -DCMAKE_CXX_FLAGS=/MP ^
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if errorlevel 1 exit /b 1
+          cmake --build build --config MinSizeRel --target clang-format
+          if errorlevel 1 exit /b 1
+
+      - name: Smoke test and package
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [ "$PLATFORM" = "windows-amd64" ]; then
+            BIN="build/MinSizeRel/bin/clang-format.exe"
+          else
+            BIN="build/bin/clang-format"
+          fi
+          test -x "$BIN" || test -f "$BIN"
+          "$BIN" --version
+          mkdir -p out
+          cp "$BIN" "out/$ASSET"
+          python - "$ASSET" <<'PY' > "out/$ASSET.sha256"
+          import hashlib, sys
+          name = sys.argv[1]
+          h = hashlib.sha256()
+          with open("out/" + name, "rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  h.update(chunk)
+          print(f"{h.hexdigest()}  {name}")
+          PY
+          cat "out/$ASSET.sha256"
+
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: clang-format-${{ matrix.platform }}
+          path: |
+            out/${{ matrix.asset }}
+            out/${{ matrix.asset }}.sha256
+          retention-days: 7
+
+  publish:
+    name: publish release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.exists == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Collect the binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write the manifest
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          sha, tag = os.environ["SHA"], os.environ["TAG"]
+          assets = {}
+          for path in sorted(pathlib.Path("dist").iterdir()):
+              if path.suffix == ".sha256":
+                  continue
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              assets[path.name] = {"size": path.stat().st_size, "sha256": digest}
+          info = {
+              "schema_version": 1,
+              "kind": "trunk",
+              "llvm_commit": sha,
+              "llvm_branch": "main",
+              "tag": tag,
+              "workflow": ".github/workflows/trunk.yml",
+              "run_url": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              "built_from_commit": os.environ["GITHUB_SHA"],
+              "assets": assets,
+              "cmake": {
+                  "linux-amd64": [
+                      "-DCMAKE_BUILD_TYPE=MinSizeRel", "-DBUILD_SHARED_LIBS=OFF",
+                      "-DLLVM_ENABLE_PROJECTS=clang", "-DLLVM_TARGETS_TO_BUILD=X86",
+                      "-DLLVM_ENABLE_ZLIB=OFF", "-DLLVM_ENABLE_ZSTD=OFF",
+                      "-DLLVM_INCLUDE_TESTS=OFF", "-DLLVM_INCLUDE_EXAMPLES=OFF",
+                      "-DLLVM_INCLUDE_BENCHMARKS=OFF", "-DLLVM_INCLUDE_DOCS=OFF",
+                  ],
+                  "windows-amd64": [
+                      "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+                      "-DLLVM_ENABLE_PROJECTS=clang", "-DLLVM_TARGETS_TO_BUILD=X86",
+                      "-DLLVM_ENABLE_ZLIB=OFF", "-DLLVM_ENABLE_ZSTD=OFF",
+                      "-DCMAKE_CXX_FLAGS=/MP",
+                  ],
+              },
+              "licenses": {
+                  "llvm": "Apache-2.0 WITH LLVM-exception",
+                  "note": "See LICENSE in this repository for the build scripts; the binary is covered by LLVM's license.",
+              },
+          }
+          pathlib.Path("dist/BUILDINFO.json").write_text(json.dumps(info, indent=2) + "\n")
+          with open("dist/SHA256SUMS", "w") as f:
+              for name, meta in assets.items():
+                  f.write(f"{meta['sha256']}  {name}\n")
+          print(open("dist/SHA256SUMS").read())
+          PY
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "clang-format trunk (${SHA:0:12})" \
+            --latest \
+            --notes "clang-format built from llvm/llvm-project@${SHA}.
+
+          Asset names are stable (`clang-format-trunk_linux-amd64`,
+          `clang-format-trunk_windows-amd64.exe`); the version is the release tag,
+          so pin the tag and check `SHA256SUMS` or `BUILDINFO.json`.
+
+          Built by [`.github/workflows/trunk.yml`](../blob/master/.github/workflows/trunk.yml)
+          on ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+
+      - name: Prune old trunk releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          keep="${KEEP_RELEASES:-12}"
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+            --json tagName,isLatest \
+            --jq '[.[] | select(.tagName | startswith("trunk-"))] | .['"$keep"':] | .[].tagName' \
+          | while read -r tag; do
+              [ -n "$tag" ] || continue
+              echo "deleting $tag"
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            done
